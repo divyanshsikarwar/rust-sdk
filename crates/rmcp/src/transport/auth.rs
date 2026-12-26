@@ -1972,6 +1972,8 @@ impl AuthorizationManager {
             }
 
             self.configure_client_id(&stored.client_id)?;
+            // A scope upgrade requests the union with these scopes (SEP-2350).
+            *self.current_scopes.write().await = stored.granted_scopes;
             return Ok(true);
         }
         Ok(false)
@@ -9361,6 +9363,62 @@ mod tests {
         let credentials_kept = store.load().await.unwrap().is_some();
 
         assert_eq!((initialized, credentials_kept), (true, true));
+    }
+
+    /// [`store_with_token_recorded_for`] whose token was granted `scopes`.
+    async fn store_with_granted_scopes(
+        client_id: &str,
+        issuer: &str,
+        scopes: &[&str],
+    ) -> InMemoryCredentialStore {
+        let store = store_with_token_recorded_for(client_id, Some(issuer)).await;
+        let mut stored = store.load().await.unwrap().unwrap();
+        stored.granted_scopes = scopes.iter().map(|scope| scope.to_string()).collect();
+        store.save(stored).await.unwrap();
+        store
+    }
+
+    #[rstest]
+    #[case::granted_scopes(&["read", "write"], "read write admin")]
+    #[case::no_recorded_scopes(&[], "admin")]
+    #[tokio::test]
+    async fn scope_upgrade_after_initialize_from_store_keeps_the_granted_scopes(
+        #[case] granted_scopes: &[&str],
+        #[case] requested_scope: &str,
+    ) {
+        let issuer = "https://auth.example.com";
+        let store = store_with_granted_scopes("dcr-client", issuer, granted_scopes).await;
+        let mut manager = manager_with_metadata(Some(auth_server_metadata(Some(issuer)))).await;
+        manager.set_credential_store(store);
+
+        assert!(manager.initialize_from_store().await.unwrap());
+        assert_eq!(manager.get_current_scopes().await, granted_scopes);
+
+        let auth_url = manager.request_scope_upgrade("admin").await.unwrap();
+        assert_eq!(
+            auth_url_query(&auth_url).get("scope").map(String::as_str),
+            Some(requested_scope)
+        );
+    }
+
+    #[rstest]
+    #[case::registered_client("dcr-client")]
+    #[case::metadata_url_client("https://client.example.com/client-metadata.json")]
+    #[tokio::test]
+    async fn initialize_from_store_ignores_the_granted_scopes_of_discarded_tokens(
+        #[case] client_id: &str,
+    ) {
+        let store =
+            store_with_granted_scopes(client_id, "https://old.example.com", &["read"]).await;
+        let mut manager =
+            manager_with_metadata(Some(auth_server_metadata(Some("https://auth.example.com"))))
+                .await;
+        manager.set_credential_store(store);
+
+        let initialized = manager.initialize_from_store().await.unwrap();
+
+        assert!(!initialized);
+        assert!(manager.get_current_scopes().await.is_empty());
     }
 
     #[rstest]
