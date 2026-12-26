@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
 use futures::{TryStreamExt, stream::BoxStream};
-use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::WWW_AUTHENTICATE};
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header::WWW_AUTHENTICATE};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -133,12 +133,23 @@ async fn connect_unix(socket_path: &str) -> Result<UnixStream, std::io::Error> {
     UnixStream::connect(socket_path).await
 }
 
+/// Reduces a URI to its path and query, the request target for a server that is
+/// not a forward proxy (RFC 9112 §3.2.1). hyper's connection API writes the URI
+/// to the request line as given.
+fn origin_form(uri: &Uri) -> Uri {
+    uri.path_and_query()
+        .cloned()
+        .map(Uri::from)
+        .unwrap_or_default()
+}
+
 /// Opens a new Unix socket connection and sends the HTTP request.
 /// One connection per request — the sidecar proxy handles connection pooling.
 async fn send_http_request(
     socket_path: &str,
-    request: Request<Full<Bytes>>,
+    mut request: Request<Full<Bytes>>,
 ) -> Result<http::Response<Incoming>, UnixSocketError> {
+    *request.uri_mut() = origin_form(request.uri());
     let stream = connect_unix(socket_path).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;

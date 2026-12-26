@@ -309,6 +309,86 @@ async fn test_unix_socket_convenience_constructor() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The request line carries only the path and query, as it does over TCP. A
+/// server that routes on the raw target finds nothing for `POST http://host/mcp`.
+#[tokio::test]
+async fn test_unix_socket_request_target_is_path_and_query() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("rmcp-test-target-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    async fn recording_handler(
+        State(received): State<Arc<Mutex<Vec<String>>>>,
+        method: http::Method,
+        uri: http::Uri,
+        headers: http::HeaderMap,
+    ) -> StatusCode {
+        let host = headers[http::header::HOST].to_str().unwrap();
+        received
+            .lock()
+            .await
+            .push(format!("{method} {uri} Host: {host}"));
+        if method == http::Method::POST {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::METHOD_NOT_ALLOWED
+        }
+    }
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .fallback(recording_handler)
+        .with_state(received.clone());
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server_handle = spawn_unix_server(listener, app);
+
+    let socket_str = socket_path.to_str().unwrap();
+    for (uri, target_and_host) in [
+        ("http://localhost:8080/mcp", "/mcp Host: localhost:8080"),
+        (
+            "http://localhost/mcp?tenant=a%20b",
+            "/mcp?tenant=a%20b Host: localhost",
+        ),
+        ("http://localhost", "/ Host: localhost"),
+    ] {
+        let client = UnixSocketHttpClient::new(socket_str, uri);
+        let uri: Arc<str> = Arc::from(uri);
+        client
+            .post_message(
+                uri.clone(),
+                ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+                    InitializedNotification::default(),
+                )),
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await?;
+        let get = client
+            .get_stream(uri.clone(), None, None, None, HashMap::new())
+            .await;
+        assert!(matches!(
+            get,
+            Err(StreamableHttpError::ServerDoesNotSupportSse)
+        ));
+        client
+            .delete_session(uri, Arc::from("unix-test-session"), None, HashMap::new())
+            .await?;
+
+        assert_eq!(
+            std::mem::take(&mut *received.lock().await),
+            ["POST", "GET", "DELETE"].map(|method| format!("{method} {target_and_host}"))
+        );
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    Ok(())
+}
+
 /// A request POST that gets 200 + `application/json` + `{}` must error.
 /// Mapping that body to Accepted would hang the caller waiting on SSE.
 #[tokio::test]
