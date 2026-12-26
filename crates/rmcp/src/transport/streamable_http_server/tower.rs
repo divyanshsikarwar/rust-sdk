@@ -2499,9 +2499,13 @@ where
                     .initialize_session(&session_id, message)
                     .await
                     .map_err(internal_error_response("create stream"))?;
+                // A rejected handshake ends the session, so there is nothing to
+                // persist and no ID to hand out.
+                let rejected = matches!(response, ServerJsonRpcMessage::Error(_));
                 // Persist session state to external store after a successful handshake.
-                if let (Some(store), Some(params)) =
-                    (&self.config.session_store, stored_init_params)
+                if !rejected
+                    && let (Some(store), Some(params)) =
+                        (&self.config.session_store, stored_init_params)
                 {
                     let state = SessionState {
                         initialize_params: params,
@@ -2533,12 +2537,14 @@ where
                     self.config.cancellation_token.child_token(),
                 );
 
-                response.headers_mut().insert(
-                    HEADER_SESSION_ID,
-                    session_id
-                        .parse()
-                        .map_err(internal_error_response("create session id header"))?,
-                );
+                if !rejected {
+                    response.headers_mut().insert(
+                        HEADER_SESSION_ID,
+                        session_id
+                            .parse()
+                            .map_err(internal_error_response("create session id header"))?,
+                    );
+                }
                 Ok(response)
             }
         } else {

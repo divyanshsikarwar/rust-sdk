@@ -6,11 +6,14 @@
     not(feature = "local")
 ))]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use axum::body::Body;
+use http::{Method, Request, StatusCode};
 use rmcp::{
-    ServiceExt,
-    model::{ClientConfig, ProtocolVersion},
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{ClientConfig, InitializeRequestParams, InitializeResult, ProtocolVersion},
+    service::RequestContext,
     transport::{
         StreamableHttpClientTransport,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -20,6 +23,7 @@ use rmcp::{
         },
     },
 };
+use rstest::rstest;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -619,5 +623,99 @@ async fn test_delete_answers_500_when_the_store_load_fails() -> anyhow::Result<(
 
     ct.cancel();
     server.await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 — a rejected `initialize` leaves no session behind
+//
+// The client gets the handler's error, but no session ID, because no session
+// survives the handshake. A stored entry would never be deleted, and a request
+// with the ID would replay the rejected handshake.
+// ---------------------------------------------------------------------------
+
+/// Refuses the client named "blocked".
+#[derive(Clone)]
+struct Gatekeeper;
+
+impl ServerHandler for Gatekeeper {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        if request.client_info.name == "blocked" {
+            return Err(ErrorData::invalid_request("client not allowed", None));
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+}
+
+/// Initializes as `client_name` and returns the session ID and the body.
+async fn initialize_as(
+    service: &StreamableHttpService<Gatekeeper, LocalSessionManager>,
+    client_name: &str,
+) -> anyhow::Result<(Option<String>, String)> {
+    let body = INITIALIZE_BODY.replace(r#""name":"test""#, &format!(r#""name":"{client_name}""#));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/mcp")
+        .header("host", "localhost")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(Body::from(body))?;
+    let response = service.handle(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .map(|id| id.to_str().map(str::to_owned))
+        .transpose()?;
+    let body = axum::body::to_bytes(Body::new(response.into_body()), usize::MAX).await?;
+    Ok((session_id, String::from_utf8(body.to_vec())?))
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_rejected_initialize_leaves_no_session(
+    #[values(true, false)] with_store: bool,
+) -> anyhow::Result<()> {
+    let store = Arc::new(InMemorySessionStore::new());
+    let session_manager = Arc::new(LocalSessionManager::default());
+    let service = StreamableHttpService::new(|| Ok(Gatekeeper), session_manager.clone(), {
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = true;
+        cfg.sse_keep_alive = None;
+        cfg.session_store = with_store.then(|| store.clone() as Arc<dyn SessionStore>);
+        cfg
+    });
+
+    let (session_id, body) = initialize_as(&service, "blocked").await?;
+    assert!(body.contains("client not allowed"), "got {body}");
+    assert_eq!(session_id, None, "no session id should be assigned");
+    assert_eq!(store.len().await, 0, "no session should be persisted");
+    // Without an ID the client cannot DELETE the session, so it has to end by itself.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session_manager.sessions.read().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the in-memory session should be closed");
+
+    // The same server still opens a session for a client that it accepts.
+    let (session_id, body) = initialize_as(&service, "allowed").await?;
+    assert!(body.contains("protocolVersion"), "got {body}");
+    let session_id = session_id.expect("session ID header must be present");
+    assert!(
+        session_manager
+            .sessions
+            .read()
+            .await
+            .contains_key(session_id.as_str())
+    );
+    assert_eq!(store.len().await, usize::from(with_store));
+
     Ok(())
 }
