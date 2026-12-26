@@ -1300,6 +1300,47 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     }
 }
 
+/// Gives every choice of a generated `oneOf` string enum the `title` that MCP requires.
+///
+/// Schemars gives a variant its own `const` entry if it has a title or a doc comment, but adds a
+/// `title` only for the former. It collects all other variants in one `enum` entry.
+///
+/// Returns `false` and leaves `schema` unchanged if it is anything else.
+#[cfg(feature = "schemars")]
+fn fill_enum_titles(schema: &mut crate::model::JsonObject) -> bool {
+    use serde_json::{Value, json};
+
+    if schema.get("type").is_some_and(|kind| kind != "string") {
+        return false;
+    }
+    let Some(Value::Array(entries)) = schema.get("oneOf") else {
+        return false;
+    };
+
+    let mut choices = Vec::new();
+    for entry in entries {
+        match (entry.get("const"), entry.get("enum")) {
+            (Some(Value::String(value)), None) => {
+                let title = entry.get("title").and_then(Value::as_str);
+                choices.push(json!({"const": value, "title": title.unwrap_or(value)}));
+            }
+            (None, Some(Value::Array(values))) if values.iter().all(Value::is_string) => {
+                choices.extend(
+                    values
+                        .iter()
+                        .map(|value| json!({"const": value, "title": value})),
+                );
+            }
+            _ => return false,
+        }
+    }
+
+    schema.insert("oneOf".to_owned(), Value::Array(choices));
+    // Schemars omits `type` for enums whose variants have their own entries.
+    schema.insert("type".to_owned(), json!("string"));
+    true
+}
+
 #[cfg(feature = "schemars")]
 fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
     use serde_json::Value;
@@ -1332,6 +1373,26 @@ fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
         }
 
         property.remove("nullable");
+
+        // For Option<Enum> with a `oneOf`, Schemars generates `anyOf: [enum, null]`.
+        if let Some(Value::Array(branches)) = property.get("anyOf")
+            && let [Value::Object(inner), null] = branches.as_slice()
+            && null.get("const").is_some_and(Value::is_null)
+        {
+            let mut inner = inner.clone();
+            if fill_enum_titles(&mut inner) {
+                property.remove("anyOf");
+                // Keywords on the field override those on the enum.
+                for (key, value) in inner {
+                    property.entry(key).or_insert(value);
+                }
+            }
+        }
+
+        fill_enum_titles(property);
+        if let Some(Value::Object(items)) = property.get_mut("items") {
+            fill_enum_titles(items);
+        }
     }
 }
 
@@ -1375,7 +1436,8 @@ impl ElicitationSchema {
     /// Generate an ElicitationSchema from a Rust type that implements JsonSchema
     ///
     /// This is a convenience method that combines schema generation and conversion.
-    /// Generated nullable properties are adapted to the MCP form schema.
+    /// Generated nullable properties are adapted to the MCP form schema. An enum
+    /// choice without a title gets its value as the title.
     ///
     /// # Example
     ///
@@ -2601,6 +2663,169 @@ mod tests {
             assert_eq!(schema["properties"]["score"], json!({"type": "number"}));
             assert_eq!(schema["required"], json!(["required_choice"]));
             Ok(())
+        }
+
+        #[derive(JsonSchema)]
+        #[schemars(inline)]
+        #[schemars(extend("type" = "string"))]
+        #[allow(dead_code)]
+        enum DocumentedEnum {
+            /// Doc comment for the first value
+            FirstValue,
+            /// Doc comment for the second value
+            SecondValue,
+        }
+
+        #[test]
+        fn enum_inference_titles_every_choice() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[schemars(inline)]
+            #[schemars(extend("type" = "string"))]
+            #[allow(dead_code)]
+            enum PartlyTitledEnum {
+                First,
+                Second,
+                #[schemars(title = "Title for the third value")]
+                Third,
+            }
+
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                documented: DocumentedEnum,
+                partly_titled: PartlyTitledEnum,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+
+            assert_eq!(
+                schema["properties"]["documented"],
+                json!({
+                    "type": "string",
+                    "oneOf": [
+                        {"const": "FirstValue", "title": "FirstValue"},
+                        {"const": "SecondValue", "title": "SecondValue"}
+                    ]
+                })
+            );
+            assert_eq!(
+                schema["properties"]["partly_titled"],
+                json!({
+                    "type": "string",
+                    "oneOf": [
+                        {"const": "First", "title": "First"},
+                        {"const": "Second", "title": "Second"},
+                        {"const": "Third", "title": "Title for the third value"}
+                    ]
+                })
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn documented_enum_inference_covers_items_and_missing_type() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[schemars(inline)]
+            #[allow(dead_code)]
+            enum DocumentedEnumWithoutType {
+                /// Doc comment for the only value
+                Only,
+            }
+
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                multi_select: Vec<DocumentedEnum>,
+                without_type: DocumentedEnumWithoutType,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+
+            assert_eq!(
+                schema["properties"]["multi_select"],
+                json!({
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            {"const": "FirstValue", "title": "FirstValue"},
+                            {"const": "SecondValue", "title": "SecondValue"}
+                        ]
+                    }
+                })
+            );
+            assert_eq!(
+                schema["properties"]["without_type"],
+                json!({"type": "string", "oneOf": [{"const": "Only", "title": "Only"}]})
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn optional_titled_enum_inference_preserves_choices() -> Result<()> {
+            #[derive(JsonSchema)]
+            #[allow(dead_code)]
+            struct Form {
+                #[schemars(description = "Description for the field")]
+                titled: Option<TitledEnum>,
+                documented: Option<DocumentedEnum>,
+                required_choice: TitledEnum,
+            }
+
+            let schema = serde_json::to_value(ElicitationSchema::from_type::<Form>()?)?;
+            let titled = json!([
+                {"const": "FirstValue", "title": "Title for the first value"},
+                {"const": "SecondValue", "title": "Title for the second value"}
+            ]);
+
+            assert_eq!(
+                schema["properties"]["titled"],
+                json!({
+                    "type": "string",
+                    "description": "Description for the field",
+                    "oneOf": titled
+                })
+            );
+            assert_eq!(
+                schema["properties"]["documented"],
+                json!({
+                    "type": "string",
+                    "oneOf": [
+                        {"const": "FirstValue", "title": "FirstValue"},
+                        {"const": "SecondValue", "title": "SecondValue"}
+                    ]
+                })
+            );
+            assert_eq!(
+                schema["properties"]["required_choice"],
+                json!({"type": "string", "oneOf": titled})
+            );
+            assert_eq!(schema["required"], json!(["required_choice"]));
+            Ok(())
+        }
+
+        #[test]
+        fn generated_property_normalization_keeps_other_unions() {
+            let schema = json!({
+                "properties": {
+                    "open_enum": {
+                        "type": "string",
+                        "oneOf": [{"const": "First", "description": "Doc"}, {"type": "string"}]
+                    },
+                    "mixed_enum": {
+                        "type": "string",
+                        "oneOf": [{"const": "First", "description": "Doc"}, {"enum": ["Second", 3]}]
+                    },
+                    "integer_enum": {"type": "integer", "oneOf": [{"const": 1, "title": "One"}]},
+                    "optional_id": {
+                        "type": "string",
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"const": null}]
+                    },
+                }
+            });
+            let mut normalized = schema.clone();
+            strip_nullable_properties(normalized.as_object_mut().unwrap());
+
+            assert_eq!(normalized, schema);
         }
 
         #[test]
