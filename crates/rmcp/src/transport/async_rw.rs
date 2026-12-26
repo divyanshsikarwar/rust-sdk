@@ -17,7 +17,7 @@ use tokio_util::{
 
 use super::{IntoTransport, Transport};
 use crate::{
-    model::{ErrorData, RequestId},
+    model::{ErrorData, JsonObject, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
@@ -776,6 +776,10 @@ where
                 }
                 try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
             };
+            let malformed_reply_id = match &parsed {
+                Ok(_) => None,
+                Err(_) => reply_id(&self.line_buf),
+            };
             self.line_buf.clear();
             self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
             match parsed {
@@ -796,6 +800,17 @@ where
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
                             tracing::debug!("Protocol error on incoming message: {e}");
+                            if let Some(id) = malformed_reply_id {
+                                // A reply is never answered, and the peer will not send this one
+                                // again: fail the request it belongs to.
+                                return Some(RxJsonRpcMessage::<Role>::error(
+                                    ErrorData::internal_error(
+                                        format!("Incoming response is not valid: {e}"),
+                                        None,
+                                    ),
+                                    Some(id),
+                                ));
+                            }
                             self.pending_error_response = Some(PendingErrorResponse::Queue(None));
                         }
                     }
@@ -932,6 +947,18 @@ fn should_ignore_notification(json_value: &serde_json::Value, method: &str) -> b
         ),
         (true, false)
     )
+}
+
+/// The id of a reply (`result` or `error`, and no `method`) that does not parse as a message.
+fn reply_id(line: &[u8]) -> Option<RequestId> {
+    let line = line.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(line);
+    let mut message: JsonObject = serde_json::from_slice(line).ok()?;
+    if message.contains_key("method")
+        || !(message.contains_key("result") || message.contains_key("error"))
+    {
+        return None;
+    }
+    serde_json::from_value(message.remove("id")?).ok()
 }
 
 /// Try to parse a message with compatibility handling for non-standard notifications
@@ -1629,6 +1656,70 @@ mod test {
                 "error": {"code": -32600, "message": "Invalid request"},
             }),
         );
+    }
+
+    /// The first message received when the peer sends `line` and then a ping, and what the
+    /// transport wrote to the peer until then.
+    #[cfg(all(feature = "client", feature = "server"))]
+    async fn receive_before_ping<Role: ServiceRole>(line: &str) -> (serde_json::Value, String) {
+        use tokio::io::AsyncReadExt;
+
+        use crate::transport::Transport;
+
+        let input = format!("{line}\n{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}}\n");
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<Role, _, _>::new(input.as_bytes(), writer);
+        let received = Transport::<Role>::receive(&mut transport).await;
+
+        drop(transport);
+        let mut written = String::new();
+        peer.read_to_string(&mut written).await.unwrap();
+        (serde_json::to_value(received).unwrap(), written)
+    }
+
+    #[cfg(all(feature = "client", feature = "server"))]
+    #[rstest::rstest]
+    #[case::result_and_null_error(r#"{"jsonrpc":"2.0","id":1,"result":{},"error":null}"#, 1.into())]
+    #[case::null_error(r#"{"jsonrpc":"2.0","id":1,"error":null}"#, 1.into())]
+    #[case::error_without_message(r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32000}}"#, "a".into())]
+    #[case::error_string(r#"{"jsonrpc":"2.0","id":1,"error":"failed"}"#, 1.into())]
+    #[case::no_version(r#"{"id":1,"result":{}}"#, 1.into())]
+    #[case::byte_order_mark("\u{feff}{\"id\":1,\"result\":{}}", 1.into())]
+    #[tokio::test]
+    async fn receive_fails_the_request_of_a_malformed_reply(
+        #[case] line: &str,
+        #[case] id: serde_json::Value,
+    ) {
+        for (received, written) in [
+            receive_before_ping::<crate::RoleClient>(line).await,
+            receive_before_ping::<crate::RoleServer>(line).await,
+        ] {
+            assert_eq!(received["id"], id, "{received}");
+            assert_eq!(received["error"]["code"], -32603, "{received}");
+            assert_eq!(written, "", "a reply must not be answered");
+        }
+    }
+
+    // Without an id to route it by, or with a `method`, the line is not known to be a reply to one
+    // of our requests.
+    #[cfg(all(feature = "client", feature = "server"))]
+    #[rstest::rstest]
+    #[case::reply_without_id(r#"{"jsonrpc":"2.0","result":{},"error":null}"#)]
+    #[case::reply_with_null_id(r#"{"jsonrpc":"2.0","id":null,"error":"failed"}"#)]
+    #[case::reply_with_unusable_id(r#"{"jsonrpc":"2.0","id":1.5,"result":{}}"#)]
+    #[case::request_with_result(r#"{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}"#)]
+    #[tokio::test]
+    async fn receive_rejects_malformed_messages_it_cannot_route(#[case] line: &str) {
+        for (received, written) in [
+            receive_before_ping::<crate::RoleClient>(line).await,
+            receive_before_ping::<crate::RoleServer>(line).await,
+        ] {
+            assert_eq!(received["method"], "ping", "{received}");
+            assert_eq!(
+                written,
+                "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}\n"
+            );
+        }
     }
 
     #[cfg(feature = "server")]

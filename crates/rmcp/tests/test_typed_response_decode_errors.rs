@@ -4,7 +4,9 @@ use std::{error::Error, time::Duration};
 
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt,
-    model::{ClientRequest, CustomRequest, InitializeResult, ProtocolVersion, ServerResult},
+    model::{
+        ClientRequest, CustomRequest, ErrorCode, InitializeResult, ProtocolVersion, ServerResult,
+    },
     service::{ClientInitializeError, RoleClient, ServiceError, serve_directly},
 };
 use serde_json::{Value, json};
@@ -96,6 +98,37 @@ async fn list_tools_keeps_the_decode_error_and_can_read_the_next_reply() {
         .await;
 }
 
+#[tokio::test]
+async fn list_tools_fails_on_a_malformed_reply_and_can_read_the_next_one() {
+    LocalSet::new()
+        .run_until(async {
+            let (transport, peer) = tokio::io::duplex(4096);
+            let mut peer = BufReader::new(peer);
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                (),
+                transport,
+                Some(InitializeResult::default().into()),
+            );
+            let respond = async {
+                let result = json!({ "tools": [] });
+                reply(&mut peer, "tools/list", json!({ "result": result, "error": null })).await;
+                // Also checks that the client did not answer the malformed reply.
+                reply(&mut peer, "tools/list", json!({ "result": result })).await;
+            };
+            let list = async { (client.list_tools(None).await, client.list_tools(None).await) };
+            let ((), (malformed, valid)) =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(respond, list) })
+                    .await
+                    .expect("a malformed reply should end the call");
+            assert!(
+                matches!(&malformed, Err(ServiceError::McpError(error)) if error.code == ErrorCode::INTERNAL_ERROR),
+                "{malformed:?}"
+            );
+            valid.expect("the next well-formed reply should succeed");
+        })
+        .await;
+}
+
 #[rstest::rstest]
 #[case("prompts/list", json!({ "prompts": [{ "description": "missing name" }] }), Some("prompts[0]"), "name")]
 #[case("resources/list", json!({ "resources": [{ "name": "missing URI" }] }), Some("resources[0]"), "uri")]
@@ -181,6 +214,28 @@ async fn initialize_keeps_the_decode_error() {
 }
 
 #[rstest::rstest]
+#[case::initialize(ClientLifecycleMode::Initialize, "initialize")]
+#[case::discover(
+    ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] },
+    "server/discover"
+)]
+#[tokio::test]
+async fn startup_fails_on_a_malformed_reply(
+    #[case] lifecycle: ClientLifecycleMode,
+    #[case] method: &'static str,
+) {
+    let error = startup_error(
+        lifecycle,
+        [(method, json!({ "result": {}, "error": null }))],
+    )
+    .await;
+    assert!(
+        matches!(&error, ClientInitializeError::JsonRpcError(error) if error.code == ErrorCode::INTERNAL_ERROR),
+        "{error:?}"
+    );
+}
+
+#[rstest::rstest]
 #[case::discover(ClientLifecycleMode::Discover {
     preferred_versions: vec![ProtocolVersion::V_2026_07_28],
 })]
@@ -203,15 +258,15 @@ async fn malformed_discovery_keeps_the_decode_error(#[case] lifecycle: ClientLif
     assert_decode_error(&error, "server/discover", None, "supportedVersions");
 }
 
+#[rstest::rstest]
+#[case::method_not_found(json!({ "error": { "code": -32601, "message": "Method not found" } }))]
+#[case::malformed_reply(json!({ "error": "Method not found" }))]
 #[tokio::test]
-async fn auto_keeps_the_decode_error_when_legacy_initialize_fails() {
+async fn auto_keeps_the_decode_error_when_legacy_initialize_fails(#[case] discover_reply: Value) {
     let error = startup_error(
         auto_lifecycle(),
         [
-            (
-                "server/discover",
-                json!({ "error": { "code": -32601, "message": "Method not found" } }),
-            ),
+            ("server/discover", discover_reply),
             ("initialize", malformed_initialize_reply()),
         ],
     )
